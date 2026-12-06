@@ -1635,6 +1635,40 @@ class FirehoseCommandHandler:
     # PERMISSIONS
     # ------------------------------------------------------------------
 
+    def _granted_unknown_kind_selectors(self, auth: AuthContext, scope: str | None) -> list[str]:
+        """Kind selectors this caller is granted that this build does not name.
+
+        The sweep over ALL_KNOWN_KINDS can only report kinds this build
+        defines, so an allow rule naming `gek.*`, or a kind from a newer
+        specification, would authorise the publish and never appear in the
+        report: the caller is told it may not publish what it in fact may.
+        Gather those selectors out of the rules themselves and reproduce them
+        verbatim, so the report describes the ACL rather than this build's
+        kind table.
+
+        Each candidate is re-checked through the evaluator the publish path
+        uses, so a deny naming the selector still wins. "*" is skipped: it is
+        a wildcard, not a kind, and expanding it would turn the shipped
+        default admin grant into an unbounded list of invented strings (and
+        change its output, which must stay as it is).
+        """
+        selectors = set()
+        for rule in self._acl._rules:
+            if rule.effect != "allow" or not rule.kinds:
+                continue
+            if not rule.matcher.matches(auth):
+                continue
+            if not rule.covers("write", command="PUBLISH_RECORD", board=scope):
+                continue
+            for selector in rule.kinds:
+                if selector == "*" or selector in ALL_KNOWN_KINDS:
+                    continue
+                if self._acl.check(
+                    auth, "write", command="PUBLISH_RECORD", kind=selector, board=scope
+                ):
+                    selectors.add(selector)
+        return sorted(selectors)
+
     def _cmd_permissions(self, data: bytes, ctx: FirehoseContext) -> bytes:
         """Report what this principal may do, as the ACL evaluates it now.
 
@@ -1642,7 +1676,10 @@ class FirehoseCommandHandler:
         kind is put through the same ACLEvaluator the enforcing paths use, so
         the answer cannot drift from what a real request would get. That is
         the whole point — a client that infers permissions from anything else
-        is maintaining a second, divergent copy of this policy.
+        is maintaining a second, divergent copy of this policy. Kinds this
+        build does not know can only be enumerated from the rules granting
+        them; see `_granted_unknown_kind_selectors`, which appends those
+        selectors verbatim to the same list.
 
         Scoped to the board in the request when one is given — but only for
         the opcodes that actually consult the board dimension (see
@@ -1691,6 +1728,7 @@ class FirehoseCommandHandler:
                 for kind in sorted(ALL_KNOWN_KINDS)
                 if self._acl.check(auth, "write", command="PUBLISH_RECORD", kind=kind, board=scope)
             ]
+            kinds += self._granted_unknown_kind_selectors(auth, scope)
 
         payload = _enc_text16(principal) + _enc_text16(ctx.role or "") + _enc_text16(board)
         payload += struct.pack(">H", len(commands))

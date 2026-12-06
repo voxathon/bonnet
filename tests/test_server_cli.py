@@ -217,6 +217,35 @@ def test_check_config_reports_unknown_acl_command(tmp_path, capsys, monkeypatch)
     assert "unknown command 'PUBLSH_RECORD'" in err
 
 
+def test_check_config_reports_unknown_acl_kind(tmp_path, capsys, monkeypatch):
+    """An unknown kind selector warns -- but not as a dead rule. Kinds are not
+    a closed set at runtime: a record of a kind this build does not define is
+    stored unvalidated, so `kinds = ["gek.*"]` genuinely authorises
+    `gek.offer`. The warning says the kind is unknown here and passes through
+    unvalidated, which is what an operator needs to know; calling it a rule
+    that can never match was simply false."""
+    monkeypatch.chdir(tmp_path)
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(
+        '[server]\norigin = "bbs.test"\n\n'
+        "[[acl]]\n"
+        'effect = "allow"\n'
+        "match.registered = true\n"
+        'actions = ["write"]\n'
+        'commands = ["PUBLISH_RECORD"]\n'
+        'kinds = ["gek.*"]\n',
+        encoding="utf-8",
+    )
+
+    main(["--config", str(cfg), "--check-config"])
+
+    err = capsys.readouterr().err
+    assert "unknown kind 'gek.*'" in err
+    assert "unknown to bonnet" in err
+    assert "pass through unvalidated" in err
+    assert "can never match anything" not in err
+
+
 def test_check_config_reports_unrecognized_keys(tmp_path, capsys, monkeypatch):
     monkeypatch.chdir(tmp_path)
     cfg = tmp_path / "config.toml"

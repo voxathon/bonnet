@@ -159,15 +159,22 @@ def _bridges_warnings(config: FirehoseConfig) -> list[str]:
 
 
 def _acl_rule_warnings(config: FirehoseConfig) -> list[str]:
-    """Flag ACL rule commands/kinds that can never match anything.
+    """Flag ACL rule commands that can never match anything, and kinds unknown here.
 
     A rule's `commands`/`kinds` are free-form strings (acl.py has no
     reference back to the real command/kind name sets - see ACLRule.from_dict),
-    so a typo silently produces a rule that never fires: on an allow it grants
-    nothing, on a deny it blocks nothing, and --check-config previously
+    so a typo silently produces a command that never matches: on an allow it
+    grants nothing, on a deny it blocks nothing, and --check-config previously
     reported the config fully valid either way. This is advisory, not fatal -
     a newer command/kind name this build doesn't know about yet is not
     actually wrong - so it warns rather than failing validation.
+
+    An unknown *kind* selector is a different case and the warning says so:
+    kinds are not a closed set at runtime. A record of a kind this build does
+    not define is accepted and stored without validation (see
+    KindValidator.validate), so `kinds = ["gek.*"]` genuinely authorises
+    publishes of `gek.offer` - the rule does match, bonnet just cannot tell
+    a deliberately forward-looking selector from a typo.
     """
     from bonnet.core.kinds import ALL_KNOWN_KINDS
     from bonnet.net.firehose_commands import CMD_NAMES
@@ -187,7 +194,7 @@ def _acl_rule_warnings(config: FirehoseConfig) -> list[str]:
             if kind not in known_kinds:
                 warnings.append(
                     f"acl rule [{i}] references unknown kind '{kind}' "
-                    "(this rule can never match anything)"
+                    "(unknown to bonnet; publishes of such kinds pass through unvalidated)"
                 )
     return warnings
 

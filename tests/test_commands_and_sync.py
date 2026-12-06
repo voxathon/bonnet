@@ -1925,3 +1925,74 @@ class TestFederationSync:
 
         origin_store.close()
         receiver_store.close()
+
+
+# ---------------------------------------------------------------------------
+# Unknown kinds: the ACL grants them and the publish path accepts them
+# ---------------------------------------------------------------------------
+
+
+def test_publish_unknown_kind_granted_by_glob(stack):
+    """A kind this build does not define is not a closed set it can refuse.
+
+    `kinds = ["gek.*"]` on an allow rule is a real grant: `_list_matches` globs
+    the kind, the validator passes an unknown kind through unvalidated, and the
+    publish lands. The rule omits `boards` because an unknown kind's effective
+    board is None (see FirehoseCommandHandler._effective_board) -- a
+    board-scoped rule cannot cover it, which is deliberately unchanged.
+    """
+    h = stack["handler"]
+    clause = Identity.from_private_key(bytes(range(120, 152)))
+    stack["acl"].add_rule(
+        ACLRule(
+            effect="allow",
+            matcher=PrincipalMatcher(pubkey=clause.public_key),
+            actions=["write"],
+            commands=["PUBLISH_RECORD"],
+            kinds=["gek.*"],
+        )
+    )
+
+    event_id = _rid(77)
+    intent = Intent(
+        event_id=event_id,
+        kind="gek.offer",
+        origin="bbs.test",
+        actor_pubkey=clause.public_key,
+        board="general",
+    )
+    resp = h.handle(_publish_request(intent, clause), _user_ctx(clause))
+
+    assert resp[0] == 0x00, resp
+    stored = stack["firehose"].get_event_by_id("bbs.test", event_id)
+    assert stored is not None
+    assert stored.kind == "gek.offer"
+
+
+def test_publish_unknown_kind_still_needs_its_own_grant(stack):
+    """The glob is a grant, not a blanket: a kind it does not match stays
+    denied, so the check above is the ACL doing the work rather than the
+    publish path ignoring kinds it does not recognise."""
+    h = stack["handler"]
+    clause = Identity.from_private_key(bytes(range(120, 152)))
+    stack["acl"].add_rule(
+        ACLRule(
+            effect="allow",
+            matcher=PrincipalMatcher(pubkey=clause.public_key),
+            actions=["write"],
+            commands=["PUBLISH_RECORD"],
+            kinds=["gek.*"],
+        )
+    )
+
+    intent = Intent(
+        event_id=_rid(78),
+        kind="other.offer",
+        origin="bbs.test",
+        actor_pubkey=clause.public_key,
+        board="general",
+    )
+    resp = h.handle(_publish_request(intent, clause), _user_ctx(clause))
+
+    assert resp[0] == 0x01
+    assert b"not permitted" in resp.lower()

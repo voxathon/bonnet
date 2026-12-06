@@ -20,16 +20,24 @@ These tests check that correspondence directly — for each principal class,
 what PERMISSIONS reports must match what the command actually does.
 """
 
+import struct
+
 import pytest
 
 from bonnet.core.acl import ACLRule, PrincipalMatcher
 from bonnet.core.crypto import Identity
+from bonnet.core.kinds import ALL_KNOWN_KINDS
 from bonnet.net.firehose_wire import (
     ProtocolError,
+    _enc_text16,
+    _expect_end,
+    _read_text16,
+    _read_u16,
     build_board_list,
     build_permissions,
     parse_board_list_response,
     parse_permissions_response,
+    parse_response,
 )
 from tests.test_firehose_http_server import (  # noqa: F401
     ORIGIN,
@@ -145,3 +153,224 @@ async def test_role_is_reported(server_stack):  # noqa: F811
 def test_request_round_trips():
     assert build_permissions("general")[0] == 0x06
     assert build_permissions() == bytes([0x06, 0x00, 0x00])
+
+
+# ---------------------------------------------------------------------------
+# Unknown kinds and selectors, reproduced verbatim from the ACL
+# ---------------------------------------------------------------------------
+
+GEK_KEY = Identity.from_private_key(bytes(range(80, 112)))
+
+
+@pytest.fixture
+def gek_stack(server_stack):  # noqa: F811
+    """The server stack on a dedicated evaluator holding only GEK's grants.
+
+    The fixture stack carries broad rules for the anonymous and unknown
+    principal classes (as a real deployment does); a test asserting the exact
+    list needs to see only what it added, so those are swapped out here. The
+    wildcard-grant question is checked separately, on the unmodified stack.
+    """
+    from bonnet.core.acl import ACLEvaluator
+
+    server_stack["command_handler"]._acl = ACLEvaluator([])
+    return server_stack
+
+
+def _grant(
+    stack,
+    *,
+    kinds,
+    commands=("PUBLISH_RECORD", "PERMISSIONS"),
+    actions=("read", "write"),
+    boards=None,
+):
+    stack["command_handler"]._acl.add_rule(
+        ACLRule(
+            effect="allow",
+            matcher=PrincipalMatcher(pubkey=GEK_KEY.public_key),
+            actions=list(actions),
+            commands=list(commands),
+            kinds=list(kinds),
+            boards=boards,
+        )
+    )
+
+
+async def test_unknown_glob_selector_is_listed_verbatim(gek_stack):  # noqa: F811
+    """The report enumerates ALL_KNOWN_KINDS, so a rule granting `gek.*` used to
+    authorise the publish and still list nothing: a caller was told it may not
+    publish what it may. The selector is reproduced as written -- not expanded
+    into specimen kinds, not normalised."""
+    _grant(gek_stack, kinds=["gek.*", "bonnet.article"], actions=["read", "write"])
+    client = gek_stack["client"]
+    await client.connect(GEK_KEY)
+
+    perms = await _perms(client)
+
+    assert "PUBLISH_RECORD" in perms.commands
+    assert perms.kinds.count("gek.*") == 1
+    # Known kinds stay listed exactly as they were, then the selectors follow.
+    assert "bonnet.article" in perms.kinds
+    assert perms.kinds == ["bonnet.article", "gek.*"]
+
+
+async def test_unknown_plain_kind_name_is_listed_verbatim(gek_stack):  # noqa: F811
+    """A selector need not be a glob: a kind from a newer specification is just
+    a name this build has not got in its table yet."""
+    future = "gek.offer"
+    assert future not in ALL_KNOWN_KINDS
+    _grant(gek_stack, kinds=[future], actions=["read", "write"])
+    client = gek_stack["client"]
+    await client.connect(GEK_KEY)
+
+    assert future in (await _perms(client)).kinds
+
+
+async def test_known_kinds_are_unchanged_by_the_addition(gek_stack):  # noqa: F811
+    """Only selectors the server does not know are appended: a rule naming a
+    known kind reports it exactly once, from the known-kind sweep."""
+    _grant(gek_stack, kinds=["bonnet.article"], actions=["read", "write"])
+    client = gek_stack["client"]
+    await client.connect(GEK_KEY)
+
+    assert (await _perms(client)).kinds == ["bonnet.article"]
+
+
+async def test_unknown_selectors_are_sorted_and_deduped(gek_stack):  # noqa: F811
+    """Two rules granting overlapping selectors must not duplicate entries: the
+    list is behind a u16 count, and a repeated entry is a report bug."""
+    _grant(gek_stack, kinds=["gek.zeta", "gek.*"], actions=["read", "write"])
+    _grant(gek_stack, kinds=["gek.*", "gek.alpha"], actions=["read", "write"])
+    client = gek_stack["client"]
+    await client.connect(GEK_KEY)
+
+    unknown = [k for k in (await _perms(client)).kinds if k not in ALL_KNOWN_KINDS]
+
+    assert unknown == ["gek.*", "gek.alpha", "gek.zeta"]
+
+
+async def test_a_deny_naming_the_selector_still_wins(gek_stack):  # noqa: F811
+    """Appending from the rules must not report a selector the evaluator would
+    refuse. Where an allow quotes `gek.*` and a deny names it, the selector is
+    not granted, so it is not listed -- and the report stays honest about the
+    consequence, since the command it would be exercised through goes with
+    it."""
+    _grant(gek_stack, kinds=["gek.*"], actions=["read", "write"])
+    gek_stack["command_handler"]._acl.add_rule(
+        ACLRule(
+            effect="deny",
+            matcher=PrincipalMatcher(pubkey=GEK_KEY.public_key),
+            actions=["write"],
+            commands=["PUBLISH_RECORD"],
+            kinds=["gek.*"],
+            boards=["*"],
+        )
+    )
+    client = gek_stack["client"]
+    await client.connect(GEK_KEY)
+
+    perms = await _perms(client)
+
+    assert "gek.*" not in perms.kinds
+    assert "PUBLISH_RECORD" not in perms.commands  # the denial the report agrees with
+
+
+async def test_wildcard_kinds_never_appear(server_stack):  # noqa: F811
+    """The shipped default admin rule grants kinds=["*"]. Expanding it would
+    invent strings and change the answer every admin already gets, so "*" is
+    skipped: it is a wildcard, not a kind."""
+    client = server_stack["client"]
+    await client.connect(SERVER_IDENTITY)
+
+    perms = await _perms(client)
+
+    assert perms.kinds == sorted(ALL_KNOWN_KINDS)
+    assert "*" not in perms.kinds
+
+
+async def test_unknown_selectors_need_publish_grant(gek_stack):  # noqa: F811
+    """Same rule as for known kinds: a kinds-only grant with no PUBLISH_RECORD
+    is not a publish grant, and enumerating kinds for it would be noise."""
+    _grant(gek_stack, kinds=["gek.*"], actions=["read"], commands=["PERMISSIONS"])
+    client = gek_stack["client"]
+    await client.connect(GEK_KEY)
+
+    perms = await _perms(client)
+
+    assert "PUBLISH_RECORD" not in perms.commands
+    assert perms.kinds == []
+
+
+async def test_unknown_selectors_follow_the_board_scope(gek_stack):  # noqa: F811
+    """A board-scoped grant is reported only where it applies. For an unknown
+    kind the effective board is None (see _effective_board) -- deliberately
+    unchanged -- so an unrelated board name must not draw the selector out,
+    while the board-free query, which is the one that answers for that
+    publish, does list it."""
+    _grant(gek_stack, kinds=["gek.*"], actions=["read", "write"], boards=["staff"])
+    client = gek_stack["client"]
+    await client.connect(GEK_KEY)
+
+    assert "gek.*" not in (await _perms(client, "general")).kinds
+    assert "gek.*" in (await _perms(client, "staff")).kinds
+    assert "gek.*" in (await _perms(client)).kinds
+
+
+async def test_response_bytes_still_decode_with_the_existing_decoder(server_stack):  # noqa: F811
+    """The wire format must not have moved: same layout, nothing trailing.
+    Walked by hand here rather than only through the client helper, so a change
+    made consistently on both sides would still fail."""
+    _grant(server_stack, kinds=["gek.*", "gek.offer"], actions=["read", "write"])
+    client = server_stack["client"]
+    await client.connect(GEK_KEY)
+
+    raw = await client._send_command(build_permissions(""))
+
+    # The existing decoder is the first word on it.
+    perms = parse_permissions_response(raw)
+    assert "gek.*" in perms.kinds and "gek.offer" in perms.kinds
+
+    # ...and then the same bytes, field by field.
+    status, payload = parse_response(raw)
+    assert status == 0x00
+    offset = 0
+    principal, offset = _read_text16(payload, offset)
+    role, offset = _read_text16(payload, offset)
+    board, offset = _read_text16(payload, offset)
+    n_commands, offset = _read_u16(payload, offset)
+    commands = []
+    for _ in range(n_commands):
+        name, offset = _read_text16(payload, offset)
+        commands.append(name)
+    n_kinds, offset = _read_u16(payload, offset)
+    kinds = []
+    for _ in range(n_kinds):
+        name, offset = _read_text16(payload, offset)
+        kinds.append(name)
+    # _expect_end raises on anything left over; asserted again so a later
+    # refactor cannot quietly start dropping a trailing field.
+    _expect_end(payload, offset, "permissions response")
+    assert offset == len(payload)
+
+    assert (principal, role, board) == (perms.principal, perms.role, perms.board)
+    assert (commands, kinds) == (perms.commands, perms.kinds)
+    assert n_commands == len(commands)
+    assert n_kinds == len(kinds)
+
+    # Length is exactly the sum of the encoded fields: no padding, no extras,
+    # and the status byte plus that sum is the whole frame.
+    encoded = (
+        _enc_text16(principal)
+        + _enc_text16(role)
+        + _enc_text16(board)
+        + struct.pack(">H", n_commands)
+        + b"".join(_enc_text16(c) for c in commands)
+        + struct.pack(">H", n_kinds)
+        + b"".join(_enc_text16(k) for k in kinds)
+    )
+    assert raw[1:] == encoded
+    assert len(raw) == 1 + len(encoded)
+
+    # Request side keeps opcode 0x06.
+    assert build_permissions("")[0] == 0x06
