@@ -1635,7 +1635,7 @@ class FirehoseCommandHandler:
     # PERMISSIONS
     # ------------------------------------------------------------------
 
-    def _granted_unknown_kind_selectors(self, auth: AuthContext, scope: str | None) -> list[str]:
+    def _granted_unknown_kind_selectors(self, auth: AuthContext) -> list[str]:
         """Kind selectors this caller is granted that this build does not name.
 
         The sweep over ALL_KNOWN_KINDS can only report kinds this build
@@ -1651,6 +1651,22 @@ class FirehoseCommandHandler:
         a wildcard, not a kind, and expanding it would turn the shipped
         default admin grant into an unbounded list of invented strings (and
         change its output, which must stay as it is).
+
+        Note this asks whether the SELECTOR STRING ITSELF passes the check,
+        so an originator who grants `gek.*` and then denies `gek.offer` still
+        sees `gek.*` listed -- the report names the glob that was written, not
+        the kinds it happens to match today.
+
+        That is why this takes no board argument: for a kind this build does
+        not recognise, `_effective_board` returns `(origin, None)` -- an
+        unknown kind is board-agnostic, so the publish path evaluates its ACL
+        with `board=None` whatever board the record names. Checking a selector
+        against the board named in the request would report a denial the relay
+        would not enforce: with an allow rule `boards = ["staff"]`,
+        `kinds = ["gek.*"]`, a query for "general" would drop the selector even
+        though publishing `gek.offer` on "general" succeeds. Evaluating with
+        the board the publish path actually uses is what keeps this list from
+        disagreeing with enforcement.
         """
         selectors = set()
         for rule in self._acl._rules:
@@ -1658,13 +1674,13 @@ class FirehoseCommandHandler:
                 continue
             if not rule.matcher.matches(auth):
                 continue
-            if not rule.covers("write", command="PUBLISH_RECORD", board=scope):
+            if not rule.covers("write", command="PUBLISH_RECORD", board=None):
                 continue
             for selector in rule.kinds:
                 if selector == "*" or selector in ALL_KNOWN_KINDS:
                     continue
                 if self._acl.check(
-                    auth, "write", command="PUBLISH_RECORD", kind=selector, board=scope
+                    auth, "write", command="PUBLISH_RECORD", kind=selector, board=None
                 ):
                     selectors.add(selector)
         return sorted(selectors)
@@ -1728,7 +1744,14 @@ class FirehoseCommandHandler:
                 for kind in sorted(ALL_KNOWN_KINDS)
                 if self._acl.check(auth, "write", command="PUBLISH_RECORD", kind=kind, board=scope)
             ]
-            kinds += self._granted_unknown_kind_selectors(auth, scope)
+        # Collected outside that branch: `commands` is itself board-scoped, so
+        # a rule `boards = ["staff"], kinds = ["gek.*"]` leaves PUBLISH_RECORD
+        # out of a "general" query while a board-agnostic `gek.offer` publish
+        # on "general" still succeeds (an unknown kind's effective board is
+        # None). Gating this list on the command would reinstate exactly the
+        # disagreement it exists to remove. Each selector is still proven
+        # individually through the evaluator, so nothing ungranted appears.
+        kinds += self._granted_unknown_kind_selectors(auth)
 
         payload = _enc_text16(principal) + _enc_text16(ctx.role or "") + _enc_text16(board)
         payload += struct.pack(">H", len(commands))

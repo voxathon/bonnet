@@ -27,6 +27,8 @@ import pytest
 from bonnet.core.acl import ACLRule, PrincipalMatcher
 from bonnet.core.crypto import Identity
 from bonnet.core.kinds import ALL_KNOWN_KINDS
+from bonnet.core.record import Intent, encode_intent, sign_intent
+from bonnet.net.firehose_commands import FirehoseContext
 from bonnet.net.firehose_wire import (
     ProtocolError,
     _enc_text16,
@@ -35,6 +37,7 @@ from bonnet.net.firehose_wire import (
     _read_u16,
     build_board_list,
     build_permissions,
+    build_publish_record,
     parse_board_list_response,
     parse_permissions_response,
     parse_response,
@@ -302,19 +305,56 @@ async def test_unknown_selectors_need_publish_grant(gek_stack):  # noqa: F811
     assert perms.kinds == []
 
 
-async def test_unknown_selectors_follow_the_board_scope(gek_stack):  # noqa: F811
-    """A board-scoped grant is reported only where it applies. For an unknown
-    kind the effective board is None (see _effective_board) -- deliberately
-    unchanged -- so an unrelated board name must not draw the selector out,
-    while the board-free query, which is the one that answers for that
-    publish, does list it."""
+async def test_unknown_selectors_ignore_the_queried_board(gek_stack):  # noqa: F811
+    """The board a PERMISSIONS query names does not change the answer for an
+    unknown selector.
+
+    For a kind this build does not recognise `_effective_board` returns
+    `(origin, None)`: an unknown kind is board-agnostic, so the publish path
+    evaluates the ACL with board=None whatever board the record names. A rule
+    `boards = ["staff"], kinds = ["gek.*"]` therefore DOES authorise publishing
+    `gek.offer` on "general" -- so reporting the selector only for "staff", or
+    only for a board-free query, would be a denial the relay does not enforce.
+    Both sides are pinned here: the report lists it for every board, and the
+    publish that follows really succeeds (see the test below).
+    """
     _grant(gek_stack, kinds=["gek.*"], actions=["read", "write"], boards=["staff"])
     client = gek_stack["client"]
     await client.connect(GEK_KEY)
 
-    assert "gek.*" not in (await _perms(client, "general")).kinds
+    assert "gek.*" in (await _perms(client, "general")).kinds
     assert "gek.*" in (await _perms(client, "staff")).kinds
     assert "gek.*" in (await _perms(client)).kinds
+
+
+async def test_publish_of_unknown_kind_on_a_named_board_matches_the_report(gek_stack):  # noqa: F811
+    """Report and enforcement, on the same rule: `boards = ["staff"]` with
+    `kinds = ["gek.*"]` lists `gek.*` for a "general" query, and publishing
+    `gek.offer` on "general" succeeds. An unknown kind's effective board is
+    None, so the board named in the record never reaches the ACL; if that is
+    ever changed, this pair fails together rather than drifting apart."""
+    _grant(gek_stack, kinds=["gek.*"], actions=["read", "write"], boards=["staff"])
+    client = gek_stack["client"]
+    await client.connect(GEK_KEY)
+    assert "gek.*" in (await _perms(client, "general")).kinds
+
+    intent = Intent(
+        event_id=bytes([(90 + i) % 256 for i in range(32)]),
+        kind="gek.offer",
+        origin=ORIGIN,
+        actor_pubkey=GEK_KEY.public_key,
+        board="general",
+    )
+    req = build_publish_record(intent, sign_intent(GEK_KEY, encode_intent(intent)), b"")
+    resp = gek_stack["command_handler"].handle(
+        req,
+        FirehoseContext(peer_pubkey=GEK_KEY.public_key, is_registered=True, origin=ORIGIN),
+    )
+
+    assert resp[0] == 0x00, resp
+    stored = gek_stack["firehose"].get_event_by_id(ORIGIN, intent.event_id)
+    assert stored is not None
+    assert stored.kind == "gek.offer"
 
 
 async def test_response_bytes_still_decode_with_the_existing_decoder(server_stack):  # noqa: F811
